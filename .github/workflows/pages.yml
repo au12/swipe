@@ -21,6 +21,10 @@ on:
 permissions:
   contents: read
 
+env:
+  CHANNEL: chrome
+  PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: 1
+
 concurrency:
   group: pages
   cancel-in-progress: false
@@ -36,7 +40,7 @@ jobs:
           node-version: 22
       - run: npm ci
       - run: npm test
-      - run: npm i --no-save playwright@1.56.1 && npx playwright install --with-deps chromium
+      - run: npm i --no-save playwright@1.63.0 # drives the Chrome that is already on the runner
       - run: node pages/check.mjs
       - run: node pages/build.mjs dist
       - uses: actions/upload-pages-artifact@v4
@@ -78,5 +82,5 @@ jobs:
         with:
           node-version: 22
       - run: npm ci
-      - run: npm i --no-save playwright@1.56.1 && npx playwright install --with-deps chromium
+      - run: npm i --no-save playwright@1.63.0 # drives the Chrome that is already on the runner
       - run: node pages/check.mjs --public
