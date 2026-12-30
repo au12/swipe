@@ -22,6 +22,7 @@ import { normalizeCode, text } from './names.js';
 import { Rooms, cleanSeatCode } from './rooms.js';
 import * as push from './push.js';
 import { createAdmin } from './admin.js';
+import { createSession } from './session.js';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -315,78 +316,19 @@ wss.on('connection', (ws, req) => {
   const ua = String(req.headers['user-agent'] ?? '').slice(0, 300) || null;
   ws.alive = true;
   ws.budget = config.messageBudget; // messages allowed per 5 seconds
-  let room = null;
-  let player = null;
-
-  const reply = (obj) => ws.readyState === 1 && ws.send(JSON.stringify(obj));
+  const session = createSession({ rooms, socket: ws, meta: { origin, ip, ua }, mayClaim: () => claimLimit(ip) });
 
   ws.on('pong', () => (ws.alive = true));
 
   ws.on('message', (raw) => {
-    if ((ws.budget -= 1) < 0) return reply({ t: 'err', m: 'Slow down a little.' });
-    let msg;
-    try {
-      msg = JSON.parse(raw.toString('utf8'));
-    } catch {
+    if ((ws.budget -= 1) < 0) {
+      if (ws.readyState === 1) ws.send(JSON.stringify({ t: 'err', m: 'Slow down a little.' }));
       return;
     }
-    if (!msg || typeof msg !== 'object') return;
-    try {
-      receive(msg);
-    } catch (err) {
-      log.warn(`Message "${text(msg.t)}" failed: ${err.stack ?? err}`);
-    }
+    session.receive(raw.toString('utf8'));
   });
 
-  function receive(msg) {
-    if (msg.t === 'hello') {
-      if (player) return;
-      const found = rooms.get(normalizeCode(msg.room));
-      if (!found) return reply({ t: 'fatal', code: 'no-room', m: 'That room does not exist (or it expired).' });
-      const token = text(msg.token);
-      if (token.length < 16 || token.length > 128) return reply({ t: 'fatal', code: 'bad-token', m: 'Bad session.' });
-      const claim = text(msg.claim) && claimLimit(ip) ? text(msg.claim) : null;
-      const result = rooms.connect(found, { token, name: msg.name, claim, origin, ip, ua }, ws);
-      if (msg.claim) reply({ t: 'claim', ok: Boolean(result.claimed) });
-      if (result.error) return reply({ t: 'fatal', code: result.code, m: result.error });
-      room = found;
-      player = result.player;
-      rooms.broadcast(room);
-      return;
-    }
-
-    // The page was hidden or shown: decides whether a turn needs a notification.
-    if (msg.t === 'vis' && player && room) {
-      if (room.players.has(player.id)) rooms.setVisible(room, player, ws, msg.v);
-      return;
-    }
-    // A code that moves this seat to another browser. Sent to this socket only.
-    if (msg.t === 'seat' && player && room) {
-      if (room.players.has(player.id) && player.sockets.has(ws)) reply({ t: 'seat', ...rooms.seatCode(room, player, { forLink: Boolean(msg.link) }) });
-      return;
-    }
-
-    if (msg.t === 'ping') return reply({ t: 'pong', now: Date.now() });
-    if (room?.gone) return; // the room was closed while this message was on its way
-
-    if (msg.t === 'a' && player && room) {
-      if (!room.players.has(player.id)) return; // kicked
-      let err;
-      try {
-        err = rooms.act(room, player, msg);
-      } catch (e) {
-        log.warn(`Action "${msg.a}" failed in ${room.code}: ${e.stack ?? e}`);
-        err = 'Something went wrong on the server.';
-      }
-      // Clients may number their requests ("n") to get a definite answer.
-      if (err) reply({ t: 'err', m: err, n: msg.n });
-      else if (msg.n != null) reply({ t: 'ack', n: msg.n });
-    }
-  }
-
-  ws.on('close', () => {
-    if (room && player && room.players.has(player.id)) rooms.disconnect(room, player, ws);
-  });
+  ws.on('close', () => session.end());
   ws.on('error', () => {});
 });
 

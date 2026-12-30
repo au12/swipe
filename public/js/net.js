@@ -1,8 +1,11 @@
-// One WebSocket per room, with automatic reconnect.
+// One connection per room, with automatic reconnect. What it connects to is
+// the backend's business: the server's WebSocket, or another player's browser.
+
+import { backend } from './backend.js';
 
 export class Connection {
-  constructor({ room, token, name, claim = null, onState, onError, onFatal, onStatus, onJoin, onSeat, onClaim, onNote, onChat, onStats }) {
-    Object.assign(this, { room, token, name, claim, onState, onError, onFatal, onStatus, onJoin, onSeat, onClaim, onNote, onChat, onStats });
+  constructor({ room, token, name, claim = null, onState, onError, onFatal, onStatus, onJoin, onSeat, onClaim, onNote, onNotify, onChat, onStats }) {
+    Object.assign(this, { room, token, name, claim, onState, onError, onFatal, onStatus, onJoin, onSeat, onClaim, onNote, onNotify, onChat, onStats });
     this.ws = null;
     this.closed = false;
     this.attempt = 0;
@@ -23,19 +26,13 @@ export class Connection {
     window.addEventListener('pagehide', this.onHide);
   }
 
-  url() {
-    const u = new URL('ws', document.baseURI);
-    u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
-    return u.toString();
-  }
-
   connect() {
     if (this.closed) return;
-    const ws = new WebSocket(this.url());
+    const ws = backend.open(this.room);
     this.ws = ws;
     ws.onopen = () => {
       // A seat code is offered once; after that this browser's own token is the seat.
-      ws.send(JSON.stringify({ t: 'hello', room: this.room, token: this.token, name: this.name, claim: this.claim || undefined }));
+      ws.send(JSON.stringify({ t: 'hello', room: this.room, token: backend.token(this.token, this.room), name: this.name, claim: this.claim || undefined }));
       this.claim = null;
       ws.send(JSON.stringify({ t: 'vis', v: document.visibilityState === 'visible' }));
       clearInterval(this.pingTimer);
@@ -77,6 +74,8 @@ export class Connection {
         this.onChat?.(msg);
       } else if (msg.t === 'note') {
         this.onNote?.(msg.m); // a message from whoever runs the server
+      } else if (msg.t === 'notify') {
+        this.onNotify?.(msg.p); // the Pages version: a notification for this browser to show itself
       }
     };
     ws.onclose = () => {

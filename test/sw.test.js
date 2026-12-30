@@ -8,7 +8,7 @@ import vm from 'node:vm';
 
 const source = fs.readFileSync(new URL('../public/sw.js', import.meta.url), 'utf8');
 
-function worker({ windows = [], scope = 'https://swipe.example.org/' } = {}) {
+function worker({ windows = [], scope = 'https://swipe.example.org/', fetch = null } = {}) {
   const handlers = {};
   const shown = [];
   const opened = [];
@@ -23,7 +23,7 @@ function worker({ windows = [], scope = 'https://swipe.example.org/' } = {}) {
       openWindow: async (url) => opened.push(url),
     },
   };
-  vm.runInNewContext(source, { self, URL });
+  vm.runInNewContext(source, { self, URL, Response, setTimeout, clearTimeout, fetch });
   const fire = async (type, event = {}) => {
     let pending = null;
     handlers[type]({ ...event, waitUntil: (p) => (pending = p) });
@@ -35,11 +35,32 @@ const message = (obj) => ({ data: { json: () => obj, text: () => JSON.stringify(
 
 test('it takes over straight away and listens for the right things', async () => {
   const w = worker();
-  assert.deepEqual(Object.keys(w.handlers).sort(), ['activate', 'install', 'notificationclick', 'push']);
+  assert.deepEqual(Object.keys(w.handlers).sort(), ['activate', 'fetch', 'install', 'notificationclick', 'push']);
   await w.fire('install');
   await w.fire('activate');
   assert.ok(w.self.skipped && w.self.claimed);
-  assert.ok(!('fetch' in w.handlers), 'no fetch handler: nothing is ever served from a cache');
+});
+
+test('when the server is down, opening the game offers the version without one', async () => {
+  const open = async (url, answer, mode = 'navigate', scope = undefined) => {
+    const w = worker({ fetch: answer, ...(scope ? { scope } : {}) });
+    let given = null;
+    w.handlers.fetch({ request: { url, mode }, respondWith: (p) => (given = p) });
+    return given && (await given);
+  };
+  const room = 'https://swipe.example.org/r/lucky-riffle-42';
+  const status = (n) => async () => new Response('from the server', { status: n });
+  for (const answer of [async () => { throw new TypeError('no network'); }, status(502), status(504), status(521)]) {
+    const page = await open(room, answer);
+    assert.equal(page.status, 503);
+    assert.match(await page.text(), /https:\/\/au12\.github\.io\/swipe\//);
+  }
+  // Anything the server itself says is passed on untouched.
+  for (const n of [200, 404, 500]) assert.equal(await (await open(room, status(n))).text(), 'from the server');
+  assert.equal((await open('https://example.org/swipe/', status(502), 'navigate', 'https://example.org/swipe/')).status, 503);
+  // Files and the admin page are none of its business.
+  assert.equal(await open('https://swipe.example.org/js/app.js', status(502), 'cors'), null);
+  assert.equal(await open('https://swipe.example.org/admin', status(502)), null);
 });
 
 test('a push becomes a notification that carries where to go', async () => {

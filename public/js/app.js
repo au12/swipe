@@ -3,6 +3,7 @@
 
 import { $, $$, esc, formatClock, icon, onColor, reducedMotion, sleep, store, toast } from './util.js';
 import { Connection } from './net.js';
+import { backend } from './backend.js';
 import { buzz, play as sfx, setSound, soundOn } from './sound.js';
 import { backHTML, faceHTML, flipHTML } from './cards.js';
 import { TEN, judge } from './rules.js';
@@ -80,15 +81,10 @@ function hydrateIcons() {
   }
 }
 
-function currentRoomCode() {
-  const base = new URL(document.baseURI).pathname;
-  const rel = location.pathname.startsWith(base) ? location.pathname.slice(base.length) : location.pathname.replace(/^\//, '');
-  const m = /^r\/([^/]+)\/?$/.exec(rel);
-  return m ? decodeURIComponent(m[1]).toLowerCase() : null;
-}
+const currentRoomCode = () => backend.currentRoom();
 
 function goToRoom(code) {
-  location.href = api(`r/${encodeURIComponent(code)}`);
+  location.href = backend.roomUrl(code);
 }
 
 function show(id) {
@@ -117,6 +113,7 @@ function sizeCards() {
 
 function boot() {
   hydrateIcons();
+  backend.init?.({ toast });
   bindGlobal();
   chat.init({
     send: (text) => {
@@ -145,13 +142,7 @@ function boot() {
 
 // ───────────────────────── home ─────────────────────────
 
-async function createRoom() {
-  const body = cfg.needsPassword ? { password: $('#create-password').value } : {};
-  const res = await fetch(api('api/rooms'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || 'Could not create a room.');
-  return data.code;
-}
+const createRoom = () => backend.create({ password: cfg.needsPassword ? $('#create-password').value : null });
 
 /**
  * The home page plays the game in miniature: cards land on a pile, lower
@@ -232,14 +223,12 @@ function showHome() {
   // Opened from the Home Screen, or just come back: offer the room you were last in.
   const last = store.get('room');
   if (last) {
-    fetch(api(`api/rooms/${encodeURIComponent(last)}`))
-      .then((res) => {
-        if (!res.ok) return;
-        const el = $('#home-back');
-        el.innerHTML = `<a class="btn btn-large" href="${esc(api(`r/${encodeURIComponent(last)}`))}">Back to ${esc(last)}</a>`;
-        el.hidden = false;
-      })
-      .catch(() => {});
+    backend.exists(last).then((there) => {
+      if (!there) return;
+      const el = $('#home-back');
+      el.innerHTML = `<a class="btn btn-large" href="${esc(backend.roomUrl(last))}">Back to ${esc(last)}</a>`;
+      el.hidden = false;
+    });
   }
 
   $('#create-form').addEventListener('submit', async (event) => {
@@ -258,12 +247,16 @@ function showHome() {
     event.preventDefault();
     let code = $('#join-code').value.trim();
     // Accept a pasted invite link as well as a bare code.
-    const fromLink = /\/r\/([^/?#\s]+)/.exec(code);
+    const fromLink = /(?:\/r\/|[?&]room=)([^/?#&\s]+)/.exec(code);
     if (fromLink) code = fromLink[1];
     code = code.toLowerCase().replace(/[\s_]+/g, '-').replace(/[^a-z0-9-]/g, '');
     if (!code) return toast('Type the room code first.', { error: true });
-    const res = await fetch(api(`api/rooms/${encodeURIComponent(code)}`)).catch(() => null);
-    if (res?.ok) goToRoom(code);
+    const button = event.target.querySelector('button');
+    button.disabled = true;
+    const there = await backend.exists(code);
+    button.disabled = false;
+    if (there) goToRoom(code);
+    else if (backend.p2p) toast(backend.notFound(there), { error: true });
     else toast('There is no room with that code. Check the spelling, or create a new room.', { error: true });
   });
 }
@@ -301,16 +294,15 @@ function enterRoom(code) {
   const params = new URLSearchParams(location.search);
   const claim = params.get('seat');
   if (claim) {
-    history.replaceState(null, '', location.pathname);
+    history.replaceState(null, '', backend.roomUrl(code));
     return connect(code, store.get('name') ?? '', claim);
   }
 
   const name = store.get('name');
+  if (name && backend.p2p) return backend.exists(code).then((there) => (there ? connect(code, name) : roomMissing(there)));
   if (name) return connect(code, name);
   // No name yet: make sure the room exists before asking for one.
-  fetch(api(`api/rooms/${encodeURIComponent(code)}`))
-    .then((res) => (res.status === 404 ? roomMissing() : askName()))
-    .catch(() => askName());
+  backend.exists(code).then((there) => (there === false ? roomMissing() : askName()));
 }
 
 /**
@@ -320,8 +312,8 @@ function enterRoom(code) {
 function followRename(code) {
   if (!code || code === currentRoomCode()) return;
   if (conn) conn.room = code;
-  history.replaceState(null, '', api(`r/${encodeURIComponent(code)}`));
-  if (push.isIOS() && !push.standalone()) carrySeat();
+  history.replaceState(null, '', backend.roomUrl(code));
+  if (!backend.p2p && push.isIOS() && !push.standalone()) carrySeat();
 }
 
 /** The pile's card shadows, in the same order as its cards. */
@@ -341,7 +333,19 @@ function togglePeek(open = $('#pile-peek').hidden) {
 
 const homeLink = () => `<a class="btn" href="${esc(api('.'))}">Go to the home page</a>`;
 
-function roomMissing() {
+function roomMissing(there = false) {
+  if (backend.p2p) {
+    // The table may only be closed for a moment: keep asking, and walk in when it opens.
+    const code = currentRoomCode();
+    notice('That table isn’t open right now', backend.notFound(there), `<button class="btn btn-primary" data-act="reload">Try again</button>${homeLink()}`);
+    const again = async () => {
+      if ($('#notice').hidden) return;
+      if (await backend.exists(code)) return location.reload();
+      setTimeout(again, 4000);
+    };
+    setTimeout(again, 4000);
+    return;
+  }
   notice(
     'That room isn’t here',
     'It may have expired, or the link has a typo.',
@@ -371,10 +375,14 @@ function connect(code, name, claim = null) {
       toast(message, { error: true });
       if (state) renderActions(state, me, ui);
     },
-    onStatus: (up) => ($('#conn-banner').hidden = up),
+    onStatus: (up) => {
+      $('#conn-banner').hidden = up;
+      if (!up && backend.p2p) $('#conn-banner').textContent = 'Lost the table. Waiting for the host’s browser…';
+    },
     // A message from whoever runs the server: long enough on screen to read twice.
     onChat: (msg) => chat.receive(msg),
     onStats: (msg) => stats.receive(msg),
+    onNotify: (message) => push.showLocal(message),
     onNote: (message) => {
       sfx('join');
       toast(String(message), { hold: Math.min(15000, 6000 + String(message).length * 45) });
@@ -458,6 +466,7 @@ function commit(next, { dealing = false } = {}) {
   if (store.get('room') !== next.code) store.set('room', next.code);
   followRename(next.code);
   chat.setYou(me.id);
+  ui.note = backend.p2p && backend.running() ? 'This table runs in your browser. Keep this page open while you play: if it closes, the game waits until you open it again.' : '';
 
   const r = next.round;
   // Keep only selections that are still playable; a flipped blind card is always in.
@@ -935,17 +944,19 @@ function notifyRow() {
   if (ui.push === 'off') return '';
   const row = (hint, control) => `<div class="set-row"><div><label>Notifications</label><small>${hint}</small></div>${control}</div>`;
   if (ui.push === 'install') {
-    return row('On an iPhone or iPad these need Swipe on your Home Screen. Tap the Share button, then <b>Add to Home Screen</b>, and open Swipe from there. Your seat comes with you.', '');
+    return row(`On an iPhone or iPad these need Swipe on your Home Screen. Tap the Share button, then <b>Add to Home Screen</b>, and open Swipe from there.${backend.p2p ? ' To bring your seat, show a seat code here first and enter it there.' : ' Your seat comes with you.'}`, '');
   }
+  // Without a server nothing can reach a closed page: say what these can do.
+  const reach = backend.p2p ? 'while Swipe is open in the background' : 'even with this device locked';
   if (ui.push === 'none') return row('This browser can’t show notifications.', '');
   if (state.notify && push.wanted()) {
     return row(
-      'On. You’ll hear when it’s your turn, or when someone sends a message, and you’re not looking, even with this device locked.',
+      `On. You’ll hear when it’s your turn, or when someone sends a message, and you’re not looking, ${reach}.`,
       `<div class="set-actions set-actions-end"><button type="button" class="btn btn-small" data-act="push-test">Send a test</button><button type="button" class="btn btn-small" data-act="push-off">Turn off</button></div>`,
     );
   }
   if (push.blocked()) return row('Blocked for this site. Allow notifications in your browser’s settings, then come back here.', '');
-  return row('Hear when it’s your turn or someone sends a message, even with this device locked.', '<button type="button" class="btn btn-small btn-you" data-act="push-on">Turn on</button>');
+  return row(`Hear when it’s your turn or someone sends a message, ${reach}.`, '<button type="button" class="btn btn-small btn-you" data-act="push-on">Turn on</button>');
 }
 
 // ───────────────────────── notifications and seats ─────────────────────────
@@ -964,7 +975,7 @@ function joined() {
   push.clearShown(`swipe-chat-${state?.code ?? currentRoomCode()}`);
   // In a Safari tab on an iPhone, keep a seat code tucked into the "Add to
   // Home Screen" link, so the installed app opens in this room as you.
-  if (push.isIOS() && !push.standalone()) carrySeat();
+  if (!backend.p2p && push.isIOS() && !push.standalone()) carrySeat();
 }
 
 function carrySeat() {
@@ -1064,7 +1075,7 @@ function renderPlayerDialog(id) {
 // ───────────────────────── events ─────────────────────────
 
 async function copyInvite() {
-  const url = api(`r/${encodeURIComponent(state?.code ?? currentRoomCode())}`);
+  const url = backend.roomUrl(state?.code ?? currentRoomCode());
   try {
     await navigator.clipboard.writeText(url);
     toast('Invite link copied. Send it to your friends.');

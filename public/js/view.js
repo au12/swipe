@@ -688,6 +688,7 @@ export function renderLobby(state, me, ui = {}) {
       ${(ui.push === 'ok' && !state.notify) || ui.push === 'install' ? `<button type="button" class="btn btn-small btn-mat" data-act="push-on">${icon('bell')}Notify me on my turn</button>` : ''}
     </div>
     <p class="lobby-rules">${rulesLine(state)} ${isHost ? '<button type="button" class="link" data-act="settings">Change</button>' : ''}</p>
+    ${ui.note ? `<p class="lobby-rules">${esc(ui.note)}</p>` : ''}
     <div class="lobby-go" style="${tint(me.color)}">
       ${
         isHost
@@ -732,6 +733,10 @@ export function renderResults(state, me) {
   if (abandoned) {
     title = 'Game called off';
     sub = 'Nobody scores for this one.';
+  } else if (matchOver && !champs.length) {
+    // Whoever won has since left the room.
+    title = 'The match is over';
+    sub = `Someone reached ${limit}, so that’s the match.`;
   } else if (matchOver) {
     const names = champs.map((p) => (p.id === me.id ? 'You' : p.name));
     const total = m.scores[champs[0]?.id] ?? 0;

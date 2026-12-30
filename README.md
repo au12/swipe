@@ -67,6 +67,22 @@ The rule sheet leaves a few things open. These are the calls the game makes; eac
 - **A skipped turn costs cards.** When the clock runs out, nothing is played and the pile stays put, but the player draws 3 cards from the stock (the cards nobody was dealt). If they had nothing they could have played (no card that fits, no ten, no four of a kind) they draw 3 or as many cards as the pile holds, whichever is more, so sitting out the clock is never better than picking up. An unflipped blind card does not count as something to play. If the stock runs out, the swiped cards are shuffled back into it. The number is `SKIP_PENALTY` in [`server/game.js`](server/game.js). A blind card that has already been flipped is the exception to all of this: it is committed, so it is played.
 - **Two can play.** The sheet says three to twenty-four; two works and is allowed.
 
+## Play without a server
+
+**<https://au12.github.io/swipe/>** is the whole game with no server behind it, for when yours is down or for anyone who doesn't have one. Rooms, invite links, computer players, chat, the turn clock, host controls, seat codes and all-time stats all work as they do here.
+
+- **One player's browser runs the table.** Whoever creates the room deals and keeps score, and everyone else's browser connects to theirs. It is the server's own code (`rooms.js`, `game.js`, `session.js`), so the rules can't drift apart.
+- **If that browser closes or its phone locks, the game waits.** Opening the page again brings everyone back with the same cards. The table does not pass to another player, so a computer makes the best host. Saved tables stay in that browser until it has been a month since they were open.
+- **Players find each other through public message servers** (the PeerJS cloud server and three public MQTT brokers, any one of which is enough), then connect directly with WebRTC. Where a network blocks that, a TURN server or the message servers carry the game instead. What goes through the message servers is encrypted between the two browsers. They are free services run by others, with no promise of being up.
+- **The host's browser holds the whole deck,** as any dealer does. Someone who knows their way around developer tools could look, so play with people you trust.
+- **Notifications only work while the page is open in the background.** Waking a locked phone takes a server.
+- **It has rooms and stats of its own.** Nothing carries over to or from a server.
+- **It works offline** against computer players once it has been opened, and it can be installed like an app.
+
+Anyone who has opened Swipe on your server before gets a link to it when the server doesn't answer.
+
+`node pages/build.mjs` builds it into `dist/`, and the [GitHub Pages workflow](.github/workflows/pages.yml) publishes it. For a fork, set *Settings > Pages > Source* to *GitHub Actions* and change `BACKUP` in `public/sw.js` to your own address. `node pages/check.mjs` plays it in several real browsers (it needs Playwright).
+
 ## Run it
 
 ### Docker Compose
@@ -269,6 +285,7 @@ server/
               with node:crypto, and the key pair
   admin.js    the admin page's side of things: sign-in, what it is shown, the
               changes it may make
+  session.js  one connection to a room: what each message from a browser means
   names.js    room codes
   config.js   environment variables
 public/       the client: plain HTML, CSS and ES modules, served as-is
@@ -281,9 +298,17 @@ public/       the client: plain HTML, CSS and ES modules, served as-is
   js/push.js    notifications from the browser's side: permission, subscribing
   js/chat.js    the chat panel and the banner a new message shows in
   js/stats.js   the all-time stat board
+  js/backend.js where rooms live: this server, or (swapped in by pages/) a browser
   js/app.js     the connection, taps, dialogs, and the order things animate in
-  sw.js         the service worker: shows notifications, makes the app installable
+  sw.js         the service worker: shows notifications, makes the app installable,
+                and offers the version without a server when this one is down
   admin/        the admin page: one HTML file, one script, one stylesheet
+pages/        the version without a server, for GitHub Pages
+  build.mjs     puts it together from public/ and server/
+  src/bus.js    reaching another browser by way of public message servers
+  src/link.js   the encrypted, then direct, line between two browsers
+  src/host.js   the table, running in a page
+  check.mjs     plays it in real browsers
 test/         rules tests and end-to-end tests over real WebSockets
 ```
 

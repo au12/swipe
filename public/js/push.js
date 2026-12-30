@@ -4,7 +4,10 @@
 
 import { store } from './util.js';
 
-let key = null; // the server's public key; a subscription is tied to it
+// The server's public key; a subscription is tied to it. The GitHub Pages
+// version has no server to send anything: its key is the word 'local', and
+// this browser shows its own notifications while the page is still open.
+let key = null;
 let registration = null;
 
 /** True when Swipe is running as an installed app rather than in a browser tab. */
@@ -31,6 +34,7 @@ export async function init(pushKey) {
  */
 export function support() {
   if (!key) return 'off';
+  if (key === 'local') return 'serviceWorker' in navigator && 'Notification' in window ? 'ok' : isIOS() && !standalone() ? 'install' : 'none';
   if ('serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window) return 'ok';
   if (isIOS() && !standalone()) return 'install';
   return 'none';
@@ -82,6 +86,10 @@ export async function enable() {
   if (!reg) throw new Error('This browser can’t show notifications.');
   if (answer === 'denied') throw new Error('Notifications are blocked for this site. Allow them in your browser’s settings, then try again.');
   if (answer !== 'granted') throw new Error('Notifications weren’t allowed, so they stay off.');
+  if (key === 'local') {
+    store.set('push', 'on');
+    return { local: true };
+  }
   let sub;
   try {
     sub = await subscribe(reg);
@@ -94,6 +102,7 @@ export async function enable() {
 
 export async function disable() {
   store.set('push', 'off');
+  if (key === 'local') return;
   try {
     const reg = await ready();
     const sub = await reg?.pushManager.getSubscription();
@@ -108,12 +117,22 @@ export async function disable() {
  */
 export async function resume() {
   if (support() !== 'ok' || !wanted() || Notification.permission !== 'granted') return null;
+  if (key === 'local') return { local: true };
   try {
     const reg = await ready();
     return reg ? (await subscribe(reg)).toJSON() : null;
   } catch {
     return null;
   }
+}
+
+/** Shows a notification from the page itself (the GitHub Pages version). */
+export async function showLocal({ title, body, tag, url } = {}) {
+  if (!wanted() || !('Notification' in window) || Notification.permission !== 'granted') return;
+  try {
+    const reg = await ready();
+    await reg?.showNotification(String(title || 'Swipe'), { body: String(body || ''), tag: tag || 'swipe', renotify: true, icon: 'icons/icon-192.png', badge: 'icons/badge-96.png', data: { url } });
+  } catch {}
 }
 
 /** You are looking at the game now: take its notification off the screen. */
