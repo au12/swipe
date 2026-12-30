@@ -1,0 +1,29 @@
+name: Probe
+on: { push: { branches: [probe] } }
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          npm i --no-save playwright@1.63.0 >/dev/null
+          cat > p.cjs <<'JS'
+          const {chromium}=require('playwright');
+          (async()=>{const b=await chromium.launch({channel:'chrome'});const p=await b.newPage();await p.goto('https://au12.github.io/swipe/');
+          console.log(JSON.stringify(await p.evaluate(async()=>{
+            const out={};
+            const enc=s=>{const b=new TextEncoder().encode(s);return [b.length>>8,b.length&255,...b]};
+            const mq=(url)=>new Promise(r=>{const t=Date.now(),log=[];const done=()=>r(log.join(' | '));let ws;try{ws=new WebSocket(url,'mqtt')}catch(e){return r(String(e))}ws.binaryType='arraybuffer';const n=m=>log.push((Date.now()-t)+'ms '+m);
+              ws.onopen=()=>{n('open');const body=[...enc('MQTT'),4,2,0,60,...enc('sw'+Math.random().toString(36).slice(2,14))];ws.send(Uint8Array.of(0x10,body.length,...body))};
+              ws.onmessage=e=>{const d=new Uint8Array(e.data);n('got '+[...d].slice(0,8));if(d[0]>>4===2){const b=[0,1,...enc('swipe-p2p/1/probe'+Math.random()),0];ws.send(Uint8Array.of(0x82,b.length,...b))}};
+              ws.onclose=e=>{n('close '+e.code);done()};ws.onerror=()=>n('error');setTimeout(done,20000)});
+            const pj=(id)=>new Promise(r=>{const t=Date.now(),log=[];const ws=new WebSocket('wss://0.peerjs.com/peerjs?key=peerjs&id='+id+'&token=abc123&version=1.5.4');const n=m=>log.push((Date.now()-t)+'ms '+m);ws.onopen=()=>n('open');ws.onmessage=e=>n(e.data);ws.onclose=e=>{n('close '+e.code+e.reason);r(log.join(' | '))};ws.onerror=()=>n('error');setTimeout(()=>r(log.join(' | ')),20000)});
+            const turn=(urls,username,credential)=>new Promise(r=>{const c=[];const pc=new RTCPeerConnection({iceServers:[{urls,username,credential}],iceTransportPolicy:username?'relay':'all'});pc.createDataChannel('x');pc.onicecandidate=e=>e.candidate&&c.push(e.candidate.type);pc.onicecandidateerror=e=>c.push('err '+e.errorCode+' '+e.errorText);pc.createOffer().then(o=>pc.setLocalDescription(o));setTimeout(()=>r(c),15000)});
+            const jobs={
+              peerjs:pj('swipe-'+Math.random().toString(16).slice(2)), peerjsPlain:pj('abc'+Math.random().toString(36).slice(2)),
+              emqx:mq('wss://broker.emqx.io:8084/mqtt'),hive:mq('wss://broker.hivemq.com:8884/mqtt'),mosq:mq('wss://test.mosquitto.org:8081/'),mosqMqtt:mq('wss://test.mosquitto.org:8081/mqtt'),mosq443:mq('wss://test.mosquitto.org/mqtt'),
+              eclipse:mq('wss://mqtt.eclipseprojects.io/mqtt'),eclipse443:mq('wss://mqtt.eclipseprojects.io:443/mqtt'),hiveCloud:mq('wss://mqtt-dashboard.com:8884/mqtt'),shiftr:mq('wss://public.cloud.shiftr.io'),
+              turnEu:turn('turn:eu-0.turn.peerjs.com:3478','peerjs','peerjsp'),turnUs:turn('turn:us-0.turn.peerjs.com:3478','peerjs','peerjsp'),stunG:turn('stun:stun.l.google.com:19302'),stunCf:turn('stun:stun.cloudflare.com:3478')};
+            for(const k in jobs) out[k]=await jobs[k]; return out;}),null,1));
+          await b.close()})();
+          JS
+          node p.cjs; curl -sS -m 10 -i https://0.peerjs.com/peerjs/id | head -20
