@@ -3,9 +3,14 @@
 //
 // The guest says "hi" to the table's address; both ends trade public keys, and
 // from then on everything they pass through the message servers is encrypted
-// with a key only they have. Over that they set up a direct WebRTC connection.
-// Where a network won't allow one, the game goes on through the message
-// servers instead, still encrypted.
+// with a key only they have. The line opens over the message servers at once,
+// so the game starts without waiting, and a direct WebRTC connection is set up
+// behind it. When that is ready the game moves onto it; if it drops, the game
+// carries on over the message servers and a new one is tried, so a phone that
+// changes networks or hiccups doesn't lose the table.
+//
+// Messages through the message servers are numbered. One that goes missing is
+// asked for again, so a second or two offline costs nothing.
 
 import { createHash, randomBytes } from './shim/crypto.js';
 
@@ -15,16 +20,27 @@ const ICE = [
 ];
 const HI_EVERY = 1_200;
 const HI_FOR = 9_000; // no answer from the table in this long: it isn't open
-const DIRECT_FOR = 7_000; // how long a direct connection gets before the game goes the long way round
-const GAP_FOR = 6_000; // a message lost on the way holds up the rest this long, then the line is redialed
+const DIRECT_TRY = 10_000; // a direct connection not up in this long is given up, for now
+const DIRECT_AGAIN = [4_000, 20_000, 60_000]; // after a direct connection fails or drops, the next tries
+const NACK_AFTER = 700; // a gap in the numbering this old: ask for what is missing
+const GAP_FOR = 8_000; // and if it never comes, the line is redialed
+const KEEP = 300; // messages kept for sending again
 const HEARTBEAT = 5_000;
-const HOST_SILENT = 20_000;
+const HOST_SILENT = 12_000;
 const GUEST_SILENT = 90_000; // a browser slows a hidden page's timers to one a minute
 const PIECE = 15_000;
 
 /** Where a table is reached. Made from its code, so the code is all a friend needs. */
 export const tableAddress = (code) => `swipe-${createHash('sha256').update(`swipe/1/${code}`).digest('hex').slice(0, 32)}`;
 export const newId = () => randomBytes(12).toString('hex');
+
+/**
+ * The newest table this browser knows of for each room. When the table moves
+ * to another player's browser it counts up, and an answer from an older one
+ * (the first host's browser, back before it has noticed) is not taken.
+ */
+export const epochs = new Map();
+export const noteEpoch = (code, epoch) => Number.isInteger(epoch) && epoch > (epochs.get(code) ?? -1) && epochs.set(code, epoch);
 
 /** For tests, sw.route in storage: 'relay' keeps the game to the message servers, 'turn' to a TURN server. */
 const route = () => {
@@ -56,15 +72,29 @@ class Link {
   constructor(id) {
     this.id = id;
     this.readyState = 0;
-    this.via = null; // 'direct' or 'relay', once open
     this.key = null;
     this.outSeq = 0;
     this.inSeq = 0;
     this.waiting = new Map(); // arrived ahead of their turn
+    this.kept = new Map(); // what was posted, by number, in case it has to go again
     this.chain = Promise.resolve();
-    this.pieces = '';
+    this.pieces = { direct: '', relay: '' };
     this.heard = Date.now();
     this.ice = []; // candidates that came before the description they belong to
+    // The direct connection. Each attempt has a number (gen). The far end moves
+    // onto it once a marker for that attempt has come through the message
+    // servers behind everything sent before it, so nothing overtakes.
+    this.gen = 0;
+    this.pc = null;
+    this.out = null; // the channel this end sends on, once it has moved
+    this.ready = 0; // the newest attempt the far end has moved onto
+    this.early = []; // [gen, item] that came direct before their marker
+  }
+
+  /** How the game is travelling: 'direct' or 'relay', once open. */
+  get via() {
+    if (this.readyState !== 1) return null;
+    return this.out?.readyState === 'open' ? 'direct' : 'relay';
   }
 
   // ── through the message servers ──
@@ -76,9 +106,21 @@ class Link {
       .then(async () => {
         const iv = crypto.getRandomValues(new Uint8Array(12));
         const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: this.aad(this.guest, s) }, this.key, new TextEncoder().encode(JSON.stringify(item))));
-        this.bus.send(this.to, { t: 'x', id: this.id, from: this.bus.address, s, e: b64(iv) + b64(sealed) }, { bulk: item.k === 'm' || item.k === 'hb' });
+        const msg = { t: 'x', id: this.id, from: this.bus.address, s, e: b64(iv) + b64(sealed) };
+        this.kept.set(s, msg);
+        this.kept.delete(s - KEEP);
+        this.bus.send(this.to, msg, { bulk: item.k === 'm' || item.k === 'hb' });
       })
       .catch(() => this.close());
+  }
+
+  /** The far end is missing messages from number `s` on: they go again, as they were. */
+  resend(s) {
+    if (!Number.isInteger(s) || this.readyState > 1) return;
+    for (let i = Math.max(s, this.outSeq - KEEP), n = 0; i < this.outSeq && n < 120; i++, n++) {
+      const msg = this.kept.get(i);
+      if (msg) this.bus.send(this.to, msg, { bulk: true });
+    }
   }
 
   /** Ties a sealed message to its sender and its place in the order, so one can't be replayed as another. */
@@ -105,37 +147,78 @@ class Link {
       this.waiting.delete(this.inSeq++);
       this.take(next, 'relay');
     }
-    clearTimeout(this.gap);
-    if (this.waiting.size && this.readyState < 2) this.gap = setTimeout(() => this.close(), GAP_FOR);
+    this.watchGap();
+  }
+
+  /** Something is missing: ask for it again, and give up on the line if it never comes. */
+  watchGap() {
+    if (!this.waiting.size) {
+      clearTimeout(this.gap);
+      clearTimeout(this.nacking);
+      this.gap = this.nacking = null;
+      return;
+    }
+    if (this.readyState > 1) return;
+    this.gap ??= setTimeout(() => this.close(), GAP_FOR);
+    if (!this.nacking) {
+      const ask = () => {
+        if (!this.waiting.size || this.readyState > 1) return (this.nacking = null);
+        this.bus.send(this.to, { t: 'nack', id: this.id, from: this.bus.address, s: this.inSeq }, { bulk: true });
+        this.nacking = setTimeout(ask, 1_500);
+      };
+      this.nacking = setTimeout(ask, NACK_AFTER);
+    }
   }
 
   // ── the direct connection ──
 
-  peer() {
+  peer(gen) {
     const pc = new RTCPeerConnection({ iceServers: ICE, iceTransportPolicy: route() === 'turn' ? 'relay' : 'all' });
     this.pc = pc;
-    pc.onicecandidate = (e) => e.candidate && this.readyState < 2 && this.post({ k: 'ice', c: e.candidate.toJSON() });
-    pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed' && this.via === 'direct') this.close();
-    };
+    pc.onicecandidate = (e) => e.candidate && this.readyState === 1 && this.gen === gen && this.post({ k: 'ice', g: gen, c: e.candidate.toJSON() });
+    pc.onconnectionstatechange = () => ['failed', 'closed'].includes(pc.connectionState) && this.lost(gen);
     return pc;
   }
 
-  channel(dc) {
-    this.dc = dc;
+  channel(dc, gen) {
+    dc.onopen = () => {
+      if (gen !== this.gen || this.readyState !== 1) return;
+      this.post({ k: 'via', g: gen }); // everything sent until now went the other way; this marks the end of it
+      this.out = dc;
+      this.failures = 0;
+      clearTimeout(this.trying);
+    };
     dc.onmessage = (e) => {
       this.heard = Date.now();
+      let item;
       try {
-        this.take(JSON.parse(e.data), 'direct');
-      } catch (err) {
-        console.warn(err);
+        item = JSON.parse(e.data);
+      } catch {
+        return;
       }
+      if (this.ready < gen) this.early.push([gen, item]);
+      else this.take(item, 'direct');
     };
-    dc.onclose = () => this.via === 'direct' && this.close();
+    dc.onclose = () => this.lost(gen);
   }
 
-  async candidate(c) {
-    if (!this.pc) return;
+  /** The direct connection didn't come up, or went: the message servers carry the game. */
+  lost(gen) {
+    if (gen !== this.gen || this.readyState > 1) return;
+    this.gen++; // whatever is still on its way for the old one is ignored
+    clearTimeout(this.trying);
+    this.out = null;
+    this.pieces.direct = '';
+    this.early = [];
+    try {
+      this.pc?.close();
+    } catch {}
+    this.pc = null;
+    this.again?.();
+  }
+
+  async candidate(gen, c) {
+    if (!this.pc || gen !== this.gen) return;
     if (!this.pc.remoteDescription) return this.ice.push(c);
     await this.pc.addIceCandidate(c).catch(() => {});
   }
@@ -148,9 +231,12 @@ class Link {
   // ── the game's traffic ──
 
   put(item) {
-    if (this.via === 'direct') {
-      if (this.dc.readyState === 'open') this.dc.send(JSON.stringify(item));
-    } else this.post(item);
+    if (this.out?.readyState === 'open') {
+      try {
+        return this.out.send(JSON.stringify(item));
+      } catch {}
+    }
+    this.post(item);
   }
 
   send(text) {
@@ -161,14 +247,19 @@ class Link {
   take(item, via) {
     if (this.readyState > 1) return;
     if (item.k === 'm') {
-      this.arrived?.(via);
+      this.arrived?.();
       if (this.readyState !== 1 || typeof item.d !== 'string') return;
-      this.pieces += item.d;
-      if (this.pieces.length > 1_000_000) return this.close();
+      this.pieces[via] += item.d;
+      if (this.pieces[via].length > 1_000_000) return this.close();
       if (item.more) return;
-      const text = this.pieces;
-      this.pieces = '';
+      const text = this.pieces[via];
+      this.pieces[via] = '';
       this.onmessage?.({ data: text });
+    } else if (item.k === 'via' && Number.isInteger(item.g)) {
+      // The far end has moved onto the direct connection: what it sent there can go through now.
+      this.ready = Math.max(this.ready, item.g);
+      const early = this.early.splice(0);
+      for (const [gen, it] of early) if (gen === this.ready) this.take(it, 'direct');
     } else if (item.k === 'hb') this.beat?.();
     else if (item.k === 'bye') this.close({ tell: false });
     else this.setup(item).catch(() => {});
@@ -184,7 +275,7 @@ class Link {
       } catch {}
     }
     this.readyState = 3;
-    for (const t of ['gap', 'patience', 'calling']) clearTimeout(this[t]);
+    for (const t of ['gap', 'nacking', 'patience', 'trying', 'retry']) clearTimeout(this[t]);
     clearInterval(this.calling);
     clearInterval(this.pulse);
     this.ended?.();
@@ -200,7 +291,9 @@ export class GuestLink extends Link {
     super(newId());
     this.guest = true;
     this.bus = bus;
+    this.code = code;
     this.to = tableAddress(code);
+    this.failures = 0;
     this.start().catch(() => this.close());
   }
 
@@ -218,8 +311,13 @@ export class GuestLink extends Link {
   async receive(msg) {
     if (msg.t === 'gone') return this.close({ tell: false });
     if (msg.t === 'x') return this.sealed(msg);
+    if (msg.t === 'nack') return this.resend(msg.s);
     if (msg.t !== 'yo' || this.answered) return;
+    // A table older than one this browser has already seen is out of date: keep asking.
+    const epoch = Number.isInteger(msg.epoch) ? msg.epoch : 0;
+    if (epoch < (epochs.get(this.code) ?? 0)) return;
     this.answered = true;
+    noteEpoch(this.code, epoch);
     clearInterval(this.calling);
     clearTimeout(this.patience);
     try {
@@ -227,30 +325,42 @@ export class GuestLink extends Link {
     } catch {
       return this.close();
     }
-    const relayOnly = route() === 'relay' || typeof RTCPeerConnection !== 'function';
-    this.patience = setTimeout(() => this.open('relay'), relayOnly ? 0 : DIRECT_FOR);
-    if (relayOnly) return;
+    this.open();
+    this.direct();
+  }
+
+  /** Tries for a direct connection behind the one through the message servers. */
+  direct() {
+    if (this.readyState !== 1 || route() === 'relay' || typeof RTCPeerConnection !== 'function') return;
+    const gen = ++this.gen;
     try {
-      const pc = this.peer();
-      const dc = pc.createDataChannel('swipe');
-      this.channel(dc);
-      dc.onopen = () => this.open('direct');
-      await pc.setLocalDescription(await pc.createOffer());
-      this.post({ k: 'offer', d: { type: 'offer', sdp: pc.localDescription.sdp } });
-    } catch {} // the wait above decides
+      const pc = this.peer(gen);
+      this.channel(pc.createDataChannel('swipe'), gen);
+      this.trying = setTimeout(() => this.lost(gen), DIRECT_TRY);
+      pc.createOffer()
+        .then((offer) => pc.setLocalDescription(offer))
+        .then(() => gen === this.gen && this.post({ k: 'offer', g: gen, d: { type: 'offer', sdp: pc.localDescription.sdp } }))
+        .catch(() => this.lost(gen));
+    } catch {
+      this.lost(gen);
+    }
+  }
+
+  /** A little later, another go. After a few failures in a row it stops: the message servers are enough. */
+  again() {
+    if (this.readyState !== 1 || this.failures >= DIRECT_AGAIN.length) return;
+    clearTimeout(this.retry);
+    this.retry = setTimeout(() => this.direct(), DIRECT_AGAIN[this.failures++]);
   }
 
   async setup(item) {
-    if (item.k === 'answer') await this.described(item.d);
-    else if (item.k === 'ice') await this.candidate(item.c);
+    if (item.k === 'answer' && item.g === this.gen && this.pc) await this.described(item.d);
+    else if (item.k === 'ice') await this.candidate(item.g, item.c);
   }
 
-  open(via) {
+  open() {
     if (this.readyState !== 0) return;
-    clearTimeout(this.patience);
-    this.via = via;
     this.readyState = 1;
-    if (via === 'relay') this.pc?.close();
     this.heard = Date.now();
     this.pulse = setInterval(() => {
       if (Date.now() - this.heard > HOST_SILENT && Date.now() - this.pulsed < HEARTBEAT * 2) return this.close();
@@ -262,13 +372,14 @@ export class GuestLink extends Link {
   }
 }
 
-/** The table's end of one guest's line. It takes whichever way the guest's first message comes. */
+/** The table's end of one guest's line. */
 export class TableLink extends Link {
-  constructor(bus, msg) {
+  constructor(bus, msg, epoch = 0) {
     super(msg.id);
     this.guest = false;
     this.bus = bus;
     this.to = msg.from;
+    this.epoch = epoch;
   }
 
   async greet(theirs) {
@@ -279,24 +390,31 @@ export class TableLink extends Link {
   }
 
   yo() {
-    if (this.pub) this.bus.send(this.to, { t: 'yo', id: this.id, pub: this.pub });
+    if (this.pub) this.bus.send(this.to, { t: 'yo', id: this.id, pub: this.pub, epoch: this.epoch });
   }
 
   async setup(item) {
-    if (item.k === 'offer' && !this.pc && typeof RTCPeerConnection === 'function') {
-      const pc = this.peer();
-      pc.ondatachannel = (e) => this.channel(e.channel);
+    if (item.k === 'offer' && Number.isInteger(item.g) && item.g > this.gen && typeof RTCPeerConnection === 'function') {
+      // A fresh attempt from the guest replaces any earlier one.
+      try {
+        this.pc?.close();
+      } catch {}
+      this.out = null;
+      this.gen = item.g;
+      this.ice = [];
+      const gen = item.g;
+      const pc = this.peer(gen);
+      pc.ondatachannel = (e) => this.channel(e.channel, gen);
       await this.described(item.d);
       await pc.setLocalDescription(await pc.createAnswer());
-      this.post({ k: 'answer', d: { type: 'answer', sdp: pc.localDescription.sdp } });
-    } else if (item.k === 'ice') await this.candidate(item.c);
+      if (gen === this.gen) this.post({ k: 'answer', g: gen, d: { type: 'answer', sdp: pc.localDescription.sdp } });
+    } else if (item.k === 'ice') await this.candidate(item.g, item.c);
   }
 
-  arrived(via) {
+  /** The line is open as soon as the guest says anything, whichever way it came. */
+  arrived() {
     if (this.readyState !== 0) return;
-    this.via = via;
     this.readyState = 1;
-    if (via === 'relay') this.pc?.close();
     this.onopen?.();
   }
 

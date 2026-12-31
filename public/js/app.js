@@ -377,7 +377,7 @@ function connect(code, name, claim = null) {
     },
     onStatus: (up) => {
       $('#conn-banner').hidden = up;
-      if (!up && backend.p2p) $('#conn-banner').textContent = 'Lost the table. Waiting for the host’s browser…';
+      if (!up && backend.p2p) $('#conn-banner').textContent = 'Reconnecting to the table…';
     },
     // A message from whoever runs the server: long enough on screen to read twice.
     onChat: (msg) => chat.receive(msg),
@@ -452,7 +452,20 @@ async function step(next, hurry) {
   if (dealing && !hurry) await showDeal(next);
 
   afterEffects(prev, next, ev, { showy: !hurry, fresh });
+  hostChanged(prev, next);
   seen = r ? { round: r.id, seq: ev.seq } : null;
+}
+
+/** Hosting moved to this player, or came back to them: they should know, since it is now theirs to deal. */
+function hostChanged(prev, next) {
+  if (!prev || prev.code !== next.code || prev.hostId === next.hostId || next.hostId !== next.you) return;
+  const name = (id) => playerOf(next, id)?.name ?? playerOf(prev, id)?.name ?? 'The host';
+  let message;
+  if (prev.awayHost === next.you) message = 'You’re the host again.';
+  else if (next.awayHost) message = `You’re the host for now. ${name(next.awayHost)} has been away a while, so dealing and the room settings are yours until they come back.`;
+  else message = `${name(prev.hostId)} made you the host. Dealing and the room settings are yours now.`;
+  sfx('join');
+  toast(message, { hold: Math.min(15000, 6000 + message.length * 45) });
 }
 
 /** Makes `next` the truth and redraws everything from it. */
@@ -466,7 +479,11 @@ function commit(next, { dealing = false } = {}) {
   if (store.get('room') !== next.code) store.set('room', next.code);
   followRename(next.code);
   chat.setYou(me.id);
-  ui.note = backend.p2p && backend.running() ? 'This table runs in your browser. Keep this page open while you play: if it closes, the game waits until you open it again.' : '';
+  ui.note = !backend.p2p || !backend.running()
+    ? ''
+    : backend.movedHere?.()
+      ? 'The table moved to your browser when the host’s dropped out. Keep this page open while you play: if it closes, another player’s browser takes over.'
+      : 'This table runs in your browser. Keep this page open while you play: if it closes, another player’s browser takes over after a few seconds.';
 
   const r = next.round;
   // Keep only selections that are still playable; a flipped blind card is always in.

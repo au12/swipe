@@ -50,15 +50,15 @@ html = html.replaceAll('{{SITE_NAME}}', 'Swipe');
 html = swap(
   html,
   'For 2 to 24 players, no accounts. Share the room link and play from your phones.',
-  'For 2 to 24 players, with no accounts and no server: the table runs in the browser of whoever creates it, so keep that page open while you play. Share the link and play from your phones, or add computer players and play alone.',
+  'For 2 to 24 players, with no accounts and no server: the table runs in the browser of whoever creates it, and moves to another player’s if that one goes. Share the link and play from your phones, or add computer players and play alone.',
 );
 html = swap(
   html,
   /<p>Swipe can tell you when it’s your turn, or when someone sends a chat message[\s\S]*?<\/p>/,
   `<p>Swipe can tell you when it’s your turn, or when someone sends a chat message, while it is open in the background. Turn it on under <strong>Room settings</strong>. On an iPhone or iPad this only works once Swipe is on your Home Screen: tap Share, then <em>Add to Home Screen</em>, and open it from there.</p>
       <h3>Who runs the table</h3>
-      <p>There is no server here. The browser that created the room deals the cards and keeps the score, and everyone else connects to it. If that page closes or its phone is locked, the game stops and waits; opening it again brings everybody back with their cards. A computer, or a phone left unlocked, makes the best host.</p>
-      <p>That browser holds the whole deck, as any dealer does, so play with people you trust.</p>`,
+      <p>There is no server here. The browser that created the room deals the cards and keeps the score, and everyone else connects to it. Two other players’ browsers keep a copy as it goes, so if that page closes or its phone is locked, one of them carries the game on after a few seconds and everybody follows with their cards. The host stays the host: when they come back they pick up where they left off.</p>
+      <p>Those browsers hold the whole deck, as any dealer does, so play with people you trust.</p>`,
 );
 write('index.html', html);
 

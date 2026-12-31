@@ -69,6 +69,8 @@ const names = (p) => p.evaluate(() => [...document.querySelectorAll('.seat .seat
 const has = (p, text, sel = 'body', timeout = 25_000) =>
   p.waitForFunction(([t, s]) => document.querySelector(s)?.textContent.includes(t), [text, sel], { timeout }).then(() => true, () => false);
 const via = (p) => p.evaluate(() => [...swipe.lines.values()].map((l) => l.via).filter(Boolean).join());
+/** The game starts over the message servers and moves to a direct connection when one is up. */
+const goesDirect = (p) => p.waitForFunction(() => [...swipe.lines.values()].some((l) => l.via === 'direct'), null, { timeout: 20_000 }).then(() => true, () => false);
 const connected = (p) => p.waitForFunction(() => document.querySelector('#conn-banner').hidden && !document.querySelector('#room').hidden, null, { timeout: 40_000 }).then(() => true, () => false);
 
 /** Taps the way a player would, in the page, until told to stop. */
@@ -104,7 +106,7 @@ try {
   const bo = await player('Bo', { phone: true });
   await bo.goto(url);
   check(await has(ana, 'Bo', '#lobby', 45_000), 'a second browser joins by the link', `${((Date.now() - began) / 1000).toFixed(1)} s`);
-  check((await via(bo)) === 'direct', 'over a direct connection', await via(bo));
+  check(await goesDirect(bo), 'and moves onto a direct connection', await via(bo));
   const cy = await player('Cy', { route: 'relay' });
   await cy.goto(url);
   check(await has(ana, 'Cy', '#lobby', 45_000), 'a third joins where direct connections are blocked');
@@ -113,7 +115,7 @@ try {
     console.log('  message servers reached:', await ana.evaluate(() => swipe.table.bus.lines.map((l) => `${new URL(l.url).host} ${l.up ? 'yes' : 'NO'}`).join(', ')));
     const tu = await player('Tu', { route: 'turn' });
     await tu.goto(url);
-    check((await has(ana, 'Tu', '#lobby', 45_000)) && (await via(tu)) === 'direct', 'a fourth joins through a TURN server, as on some mobile networks', await via(tu));
+    check((await has(ana, 'Tu', '#lobby', 45_000)) && (await goesDirect(tu)), 'a fourth joins through a TURN server, as on some mobile networks', await via(tu));
     await tu.evaluate(() => document.querySelector('[data-act="stand"]').click());
     await wait(1500);
     await tu.close();
@@ -148,11 +150,12 @@ try {
   await mine(bo);
   const before = await mine(bo);
   await ana.reload();
-  check(await has(bo, 'Waiting for the host', '#conn-banner:not([hidden])', 25_000), 'the others are told the table is gone for a moment');
+  check(await has(bo, 'Reconnecting', '#conn-banner:not([hidden])', 25_000), 'the others are told the table is gone for a moment');
   check(await connected(bo), 'the phone gets back in by itself');
   check(await connected(cy), 'so does the browser on the message servers');
   await wait(800);
   check(before.length > 20 && (await mine(bo)) === before, 'with the same cards');
+  check(await ana.evaluate(() => swipe.table !== null), 'and the table is back in the host’s browser');
 
   phase('A whole game');
   for (const p of [ana, bo, cy]) await autoplay(p);
@@ -206,6 +209,51 @@ try {
   await solo.click('[data-act="add-bot"]');
   await solo.click('[data-act="start"]:visible');
   check(await solo.waitForFunction(() => document.querySelectorAll('#hand .card').length === 12, null, { timeout: 30_000 }).then(() => true, () => false), 'it opens offline and deals a game against the computer');
+
+  phase('The host’s browser goes away in the middle of a game');
+  const host = second;
+  await host.click('[data-act="start"]:visible');
+  for (const p of [host, cy]) await p.waitForFunction(() => document.querySelectorAll('#hand .card').length >= 12 && /turn/i.test(document.querySelector('.turn-name')?.textContent ?? ''), null, { timeout: 40_000 });
+  const code = new URL(url).searchParams.get('room');
+  const standby = await cy.waitForFunction(() => swipe.copy?.rank === 1, null, { timeout: 15_000 }).then(() => true, () => false);
+  check(standby, 'another player’s browser keeps a copy of the table');
+  const roomOf = (p) => p.evaluate(() => {
+    const room = swipe.table?.rooms.get(swipe.table.code);
+    if (!room) return null;
+    const ana = [...room.players.values()].find((x) => x.name === 'Ana');
+    return { host: room.hostId === ana?.id, anaOnline: ana?.online, seq: room.round?.last?.seq ?? 0, turnName: room.players.get(room.round?.order[room.round.turn])?.name, epoch: room.epoch ?? 0 };
+  });
+  const cards = await mine(cy);
+  const t1 = Date.now();
+  await host.close();
+  check(await cy.waitForFunction(() => swipe.table !== null, null, { timeout: 30_000 }).then(() => true, () => false), 'it carries the game on when the host’s browser closes', `${((Date.now() - t1) / 1000).toFixed(1)} s`);
+  check(await has(cy, 'moved to yours'), 'and says so on that screen');
+  check(await connected(di), 'the others follow it there');
+  check(await connected(cy), 'and that player is still in the game');
+  check((await mine(cy)) === cards, 'with the same cards');
+  const moved = await roomOf(cy);
+  check(moved?.host && !moved.anaOnline, 'Ana is still the host while she is away', moved);
+  check(moved?.epoch === 1, 'the table counts the move', moved?.epoch);
+  if (moved?.turnName && moved.turnName !== 'Ana') {
+    for (const p of [cy, di]) await autoplay(p);
+    check(await cy.waitForFunction((seq) => swipe.table.rooms.get(swipe.table.code).round.last.seq > seq, moved.seq, { timeout: 20_000 }).then(() => true, () => false), 'turns go on without her');
+    for (const p of [cy, di]) await stopAuto(p);
+  }
+
+  phase('The host comes back');
+  const back = await ana.context().newPage();
+  back.on('pageerror', (e) => errors.push(`Ana again: ${e.message}`));
+  await back.goto(url);
+  check(await connected(back), 'she gets back in');
+  check(await back.evaluate(() => swipe.table === null), 'as a guest of the table where it now is, not a second table');
+  await cy.waitForFunction(() => [...swipe.table.rooms.get(swipe.table.code).players.values()].some((p) => p.name === 'Ana' && p.online), null, { timeout: 30_000 }).catch(() => {});
+  const after = await roomOf(cy);
+  check(after?.host && after.anaOnline, 'and she is still the host', after);
+  await back.click('header [data-act="settings"], [data-act="settings"]:visible');
+  check(await back.waitForFunction(() => document.querySelector('#settings-body [data-act="end-game"]') && !document.querySelector('#settings-body .readonly-note'), null, { timeout: 10_000 }).then(() => true, () => false), 'with the host’s controls on her screen');
+  await back.keyboard.press('Escape');
+  check(await cy.evaluate((c) => localStorage.getItem(`sw.file:table/${c}/rooms.json`) !== null, code), 'the table is saved where it runs now');
+  check(await back.evaluate((c) => localStorage.getItem(`sw.file:table/${c}/rooms.json`) === null, code), 'and her out-of-date copy is gone');
 
   if (broker) {
     phase('What the message servers could read');

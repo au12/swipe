@@ -70,7 +70,9 @@ class Line {
 
   set(up) {
     if (up) this.tries = 0;
+    const was = this.up;
     this.up = up;
+    if (up && !was) this.bus.onUp?.();
   }
 
   close() {

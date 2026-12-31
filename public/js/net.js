@@ -82,7 +82,8 @@ export class Connection {
       clearInterval(this.pingTimer);
       if (this.closed || this.ws !== ws) return;
       this.onStatus?.(false);
-      const delay = Math.min(8000, 400 * 2 ** this.attempt++);
+      // Another browser keeps asking for its first few seconds on its own (see pages/), so it needs little wait in between.
+      const delay = Math.min(backend.p2p ? 2000 : 8000, 400 * 2 ** this.attempt++);
       this.retryTimer = setTimeout(() => this.connect(), delay);
     };
     ws.onerror = () => {};

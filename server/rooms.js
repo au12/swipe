@@ -12,7 +12,10 @@ import { normalizeCode, roomCode, text } from './names.js';
 import * as push from './push.js';
 import { rankName } from '../public/js/rules.js';
 
-const HOST_HANDOVER_MS = 45_000; // an offline host is replaced after this
+// An away host keeps hosting through any game in progress, and for this long
+// after they were last seen. Then, between games, it passes to whoever has been
+// in the room longest, and goes back to them when they return.
+const HOST_HANDOVER_MS = 5 * 60_000;
 const FLIP_PAUSE_MS = Math.min(1_600, Math.round(config.botDelayMs * 1.6)); // a beat for the table to see a flipped blind card
 const STALE_SEAT_MS = 120_000; // offline this long when a new match is dealt: you watch
 const MAX_BOTS = 23;
@@ -111,6 +114,7 @@ export class Rooms {
       lastActive: now(),
       expiry: null, // null: the usual time after it was last used. 'never', or a fixed time, when the admin says so.
       hostId: null,
+      homeHostId: null, // the host it passed from while they were away, who gets it back on return
       locked: false,
       settings: defaultSettings(),
       players: new Map(),
@@ -247,6 +251,7 @@ export class Rooms {
         socket.close(4001, 'kicked');
       } catch {}
     }
+    if (room.homeHostId === p.id) room.homeHostId = null;
     if (room.hostId === p.id) {
       room.hostId = null;
       this.ensureHost(room);
@@ -282,8 +287,14 @@ export class Rooms {
         if (now() - p.seenAt > (inMatch.has(p.id) ? 6 : 1) * 3600_000) {
           if (inMatch.has(p.id)) this.unseat(room, p);
           room.players.delete(p.id);
+          if (room.homeHostId === p.id) room.homeHostId = null;
           changed = true;
         }
+      }
+      // An away host's time may have run out since anything last happened here.
+      if (online && this.ensureHost(room)) {
+        this.broadcast(room);
+        changed = true;
       }
     }
     if (changed) this.scheduleSave();
@@ -345,6 +356,11 @@ export class Rooms {
     player.sockets.add(socket);
     player.online = true;
     player.seenAt = now();
+    // Hosting passed to someone else while this player was away: it comes back.
+    if (room.homeHostId === player.id) {
+      room.hostId = player.id;
+      room.homeHostId = null;
+    }
     this.ensureHost(room);
     // The clock stops while a room is empty and picks up when someone returns.
     const r = room.round;
@@ -393,6 +409,7 @@ export class Rooms {
       this.unseat(room, stray);
       room.players.delete(stray.id);
       if (room.hostId === stray.id) room.hostId = owner.id;
+      if (room.homeHostId === stray.id) room.homeHostId = owner.id;
       for (const s of stray.sockets) {
         try {
           s.close(4002, 'seat changed'); // its tabs reconnect, and come back as the owner
@@ -623,6 +640,7 @@ export class Rooms {
         this.unseat(room, p);
         room.players.delete(p.id);
         if (room.hostId === p.id) room.hostId = survivor.id;
+        if (room.homeHostId === p.id) room.homeHostId = survivor.id;
         removed.push(p.name);
         for (const socket of p.sockets) {
           try {
@@ -760,13 +778,22 @@ export class Rooms {
     this.broadcast(room);
   }
 
-  /** Makes sure the room has a reachable host. Returns true if it changed. */
+  /**
+   * Makes sure the room has a reachable host. Returns true if it changed.
+   * Nobody loses hosting for dropping out for a while: an away host keeps it
+   * through a game in progress, and for HOST_HANDOVER_MS after they were last
+   * seen. Only then, between games, does it pass on, and it is remembered
+   * whose it was so it can go back to them.
+   */
   ensureHost(room) {
     const host = room.players.get(room.hostId);
-    if (host && (host.online || now() - host.seenAt < HOST_HANDOVER_MS)) return false;
+    if (host?.online) return false;
+    if (host && (live(room) || now() - host.seenAt < HOST_HANDOVER_MS)) return false;
     const next = [...room.players.values()].filter((p) => p.online && !p.bot).sort((a, b) => a.joinedAt - b.joinedAt)[0];
     if (!next || next.id === room.hostId) return false;
+    if (host && !room.homeHostId) room.homeHostId = host.id;
     room.hostId = next.id;
+    if (room.homeHostId === next.id) room.homeHostId = null;
     return true;
   }
 
@@ -851,6 +878,7 @@ export class Rooms {
       now: now(),
       you: me.id,
       hostId: room.hostId,
+      awayHost: room.homeHostId ?? null, // who hosting goes back to when they return
       locked: room.locked,
       settings: room.settings,
       limits: { min: game.MIN_PLAYERS, max: game.MAX_PLAYERS },
@@ -1007,6 +1035,7 @@ export class Rooms {
         this.recordGame(room, r);
         this.checkMatch(room);
       }
+      this.ensureHost(room); // an away host, now that the game is over
     }
     this.syncTimer(room);
     this.alertTurn(room);
@@ -1230,7 +1259,10 @@ export class Rooms {
         err = hostOnly();
         const p = target();
         if (!err && (!p || p.bot)) err = 'That player can’t host.';
-        if (!err) room.hostId = p.id;
+        if (!err) {
+          room.hostId = p.id;
+          room.homeHostId = null; // handed over on purpose: it stays handed over
+        }
         break;
       }
       case 'kick': {
@@ -1290,7 +1322,8 @@ export class Rooms {
       return {
         ...rest,
         // (Addresses and browsers are for the admin page while someone is connected. They are not written to disk.)
-        players: [...players.values()].map(({ sockets, ip, ua, said, chatPushedAt, ...p }) => ({ ...p, online: Boolean(p.bot) })),
+        // Someone connected right now was last seen now, which matters to whoever loads this: an away host keeps hosting for a while.
+        players: [...players.values()].map(({ sockets, ip, ua, said, chatPushedAt, ...p }) => ({ ...p, seenAt: p.online && !p.bot ? now() : p.seenAt, online: Boolean(p.bot) })),
       };
     });
   }
